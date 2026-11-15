@@ -1,3 +1,16 @@
+# Confy 0.4.3 — nested configuration source isolation
+
+Nested mappings now use a pure internal wrapper instead of recursively
+constructing source-loading `Config` instances. Outer `load_dotenv_file=False`
+and environment prefixes remain effective through nested tables, list items,
+namespace access, and dynamically created mappings. Nested access no longer
+silently reintroduces `.env` or unprefixed environment values.
+
+Validation: the full suite passed 849 tests, including regression coverage in
+`tests/robustness/test_nested_source_isolation.py`.
+
+---
+
 # Confy Release Notes - June 2026 Boundary Guardrail Release
 
 Prepared for merging `av/improvements_june-2026` into `main`.

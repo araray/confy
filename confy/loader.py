@@ -258,7 +258,7 @@ def set_by_dot(
             log.warning(
                 f"Warning: Overwriting non-dictionary list element at index {idx} in path '{key}' during set_by_dot."
             )
-            new_dict = Config({}) if isinstance(cfg, Config) else {}
+            new_dict = Config._from_mapping({}) if isinstance(cfg, Config) else {}
             d[idx] = new_dict
             d = new_dict
             continue
@@ -288,7 +288,7 @@ def set_by_dot(
                 )
             # Create a new dictionary (or Config if target is Config)
             # Ensure we create the right type (dict or Config) based on the container
-            new_dict = Config({}) if isinstance(d, Config) else {}
+            new_dict = Config._from_mapping({}) if isinstance(d, Config) else {}
             d[p] = new_dict
             current_val = new_dict  # Update current_val to the newly created dict
         # Move deeper into the dictionary structure
@@ -317,7 +317,7 @@ def set_by_dot(
             and isinstance(value, dict)
             and not isinstance(value, Config)
         ):
-            d[idx] = Config(value)
+            d[idx] = Config._from_mapping(value)
         else:
             d[idx] = value
         return
@@ -332,7 +332,7 @@ def set_by_dot(
         and isinstance(value, dict)
         and not isinstance(value, Config)
     ):
-        d[final_key] = Config(value)
+        d[final_key] = Config._from_mapping(value)
     else:
         d[final_key] = value
 
@@ -366,7 +366,7 @@ def _force_set_by_dot(
                 log.warning(
                     f"Warning: Overwriting non-dictionary key '{p}' (type: {type(current_val).__name__}) in path '{key}' during set_by_dot."
                 )
-            new_dict = Config({}) if isinstance(d, Config) else {}
+            new_dict = Config._from_mapping({}) if isinstance(d, Config) else {}
             d[p] = new_dict
             current_val = new_dict
         d = current_val
@@ -377,7 +377,7 @@ def _force_set_by_dot(
         and isinstance(value, dict)
         and not isinstance(value, Config)
     ):
-        d[final_key] = Config(value)
+        d[final_key] = Config._from_mapping(value)
     else:
         d[final_key] = value
 
@@ -1673,6 +1673,28 @@ class Config(dict[str, Any]):
         # Return deepcopy to prevent modification of input dict (though structure is new)
         return copy.deepcopy(structured_overrides)
 
+    @classmethod
+    def _from_mapping(cls, data: Mapping[str, Any]) -> "Config":
+        """Wrap resolved values without loading configuration sources again.
+
+        Nested objects are views over data already resolved by the root.
+        Calling the public constructor here would reread environment variables
+        and discover .env files, even if the root explicitly disabled them.
+        """
+        wrapped = dict.__new__(cls)
+        dict.__init__(wrapped, data)
+        for name, value in {
+            "_prefix": None,
+            "_load_dotenv_file": False,
+            "_env_remap_fallback": "nested",
+            "_app_prefixes": {},
+            "_track_provenance": False,
+            "_provenance": None,
+        }.items():
+            object.__setattr__(wrapped, name, value)
+        cls._wrap_nested_items(wrapped)
+        return wrapped
+
     @staticmethod
     def _wrap_nested_items(data: Union[dict[str, Any], list[Any], "Config"]):
         """Recursively wraps nested dicts in Config objects *in-place*."""
@@ -1681,7 +1703,7 @@ class Config(dict[str, Any]):
                 value = data[key]
                 if isinstance(value, dict):
                     if not isinstance(value, Config):
-                        data[key] = Config(value)
+                        data[key] = Config._from_mapping(value)
                     Config._wrap_nested_items(data[key])  # Recurse into dict/Config
                 elif isinstance(value, list):
                     Config._wrap_nested_items(value)  # Recurse into list
@@ -1689,7 +1711,7 @@ class Config(dict[str, Any]):
             for i, item in enumerate(data):
                 if isinstance(item, dict):
                     if not isinstance(item, Config):
-                        data[i] = Config(item)
+                        data[i] = Config._from_mapping(item)
                     Config._wrap_nested_items(
                         data[i]
                     )  # Recurse into dict/Config in list
@@ -1749,7 +1771,7 @@ class Config(dict[str, Any]):
             return
         wrapped_value = value
         if isinstance(value, dict) and not isinstance(value, Config):
-            wrapped_value = Config(value)
+            wrapped_value = Config._from_mapping(value)
             self._wrap_nested_items(wrapped_value)
         elif isinstance(value, list):
             new_list = copy.deepcopy(value)
@@ -1828,12 +1850,12 @@ class Config(dict[str, Any]):
         if sub is None:
             # Create empty namespace so subsequent attribute access
             # returns Config() instead of raising AttributeError
-            sub = Config()
+            sub = Config._from_mapping({})
             self[name] = sub
             return sub
         if isinstance(sub, dict) and not isinstance(sub, Config):
             # Wrap raw dict into Config for dot-notation access
-            wrapped = Config(sub)
+            wrapped = Config._from_mapping(sub)
             self[name] = wrapped
             return wrapped
         return sub

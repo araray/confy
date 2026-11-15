@@ -28,6 +28,6 @@ try:
 except _PackageNotFoundError:  # pragma: no cover - running from a source tree
     # Fallback for environments where confy is importable but not installed
     # (e.g. sys.path manipulation). Keep in sync with pyproject.toml.
-    __version__ = "0.4.2"
+    __version__ = "0.4.3"
 
 __all__ = ["contains_dot", "__version__"]

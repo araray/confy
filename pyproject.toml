@@ -11,7 +11,7 @@ include = ["confy*"]
 
 [project]
 name = "confy"
-version = "0.4.2"
+version = "0.4.3"
 description = "Minimal Python configuration library with dot-notation, JSON/TOML, env-var and dict overrides."
 readme = "README.md"
 requires-python = ">=3.10"
