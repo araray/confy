@@ -17,7 +17,6 @@ Thread-safety:
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import math
@@ -84,29 +83,50 @@ def _json_type_name(value: Any) -> str:
     return "redacted"
 
 
-def _is_json_safe(value: Any) -> bool:
-    """True if ``value`` is fully JSON-compatible (no stringification)."""
+class _UnsupportedJSONValue(Exception):
+    """Raised internally when a value cannot be projected to JSON."""
+
+
+def _to_json_value(value: Any, ancestry: frozenset[int]) -> Any:
+    """Project ``value`` to an ordinary, detached JSON-compatible structure.
+
+    Read-only mappings (e.g. ``MappingProxyType``) and other ``Mapping``
+    instances become plain ``dict`` objects, sequences become plain ``list``
+    objects, and every nested container is rebuilt so nothing is shared with
+    the caller. Unsupported leaves (non-JSON runtime objects, non-finite
+    numbers, non-string mapping keys) and cyclic structures raise
+    :class:`_UnsupportedJSONValue` instead of crashing or recursing forever.
+    ``ancestry`` holds ``id()`` markers of containers on the active path only,
+    so shared acyclic subtrees still project at every path.
+    """
     if value is None or isinstance(value, bool):
-        return True
+        return value
     if isinstance(value, float):
-        return math.isfinite(value)
+        if not math.isfinite(value):
+            raise _UnsupportedJSONValue("non-finite number")
+        return value
     if isinstance(value, int):
-        return True
+        return value
     if isinstance(value, str):
-        return True
+        return value
     if isinstance(value, (list, tuple)):
-        return all(_is_json_safe(item) for item in value)
+        marker = id(value)
+        if marker in ancestry:
+            raise _UnsupportedJSONValue("cyclic sequence")
+        ancestry = ancestry | {marker}
+        return [_to_json_value(item, ancestry) for item in value]
     if isinstance(value, Mapping):
-        return all(
-            isinstance(key, str) and _is_json_safe(item)
-            for key, item in value.items()
-        )
-    return False
-
-
-def _fresh_json_copy(value: Any) -> Any:
-    """Return a fresh plain (JSON-compatible) copy of a JSON-safe value."""
-    return json.loads(json.dumps(copy.deepcopy(value), ensure_ascii=False))
+        marker = id(value)
+        if marker in ancestry:
+            raise _UnsupportedJSONValue("cyclic mapping")
+        ancestry = ancestry | {marker}
+        projected: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise _UnsupportedJSONValue("non-string mapping key")
+            projected[key] = _to_json_value(item, ancestry)
+        return projected
+    raise _UnsupportedJSONValue("unsupported runtime object")
 
 
 def _source_descriptors(
@@ -244,15 +264,20 @@ def project_snapshot(
     # literal indexing (never membership tests, whose semantics can differ),
     # and a missing component yields an empty entries list.
     node: Any = values
+    ancestry: set[int] = set()
     for depth, component in enumerate(selector):
-        if not isinstance(node, Mapping):
+        if not isinstance(node, Mapping) or id(node) in ancestry:
+            # Fail closed without disclosing or echoing caller-supplied
+            # values; a selector may not descend through a mapping that is
+            # already on the active path (the cyclic edge a full projection
+            # redacts).
             node = _MISSING
             break
-        ancestor_decision = disclosure_policy(selector[:depth], node)
-        if ancestor_decision != "show":
+        if disclosure_policy(selector[:depth], node) != "show":
             # Fail closed without disclosing or echoing caller-supplied values.
             node = _MISSING
             break
+        ancestry.add(id(node))
         try:
             node = node[component]
         except KeyError:
@@ -268,6 +293,7 @@ def project_snapshot(
             history,
             source_labeler,
             entries,
+            frozenset(ancestry),
         )
     return SnapshotView.create(entries, provenance_available=history is not None)
 
@@ -279,17 +305,29 @@ def _project_node(
     history: Callable[[tuple[str, ...]], Sequence[str]] | None,
     source_labeler: Callable[[str], str | None] | None,
     entries: list[dict[str, Any]],
+    ancestry: frozenset[int] = frozenset(),
 ) -> None:
-    """Recursively project one node, honoring the disclosure policy."""
+    """Recursively project one node, honoring the disclosure policy.
+
+    ``ancestry`` holds ``id()`` markers of the mapping containers on the
+    active descent path, used to redact cyclic edges without losing ordinary
+    sibling rows.
+    """
     decision = disclosure_policy(path, node)
     if decision == "omit":
         return
-    if decision == "redact":
-        entries.append(_snapshot_row(path, "redacted", history, source_labeler))
-        return
-    if decision not in ("show", "redact", "omit"):
+    if decision not in ("show", "redact"):
         # Unrecognized decisions fail closed: the row is simply omitted,
         # without raising or interpolating the caller-supplied value.
+        return
+    if isinstance(node, Mapping) and id(node) in ancestry:
+        # Cyclic edge (this mapping is already on the active descent path):
+        # honor the policy above ("omit" stays omitted), then redact the
+        # edge without interpolating the value.
+        entries.append(_snapshot_row(path, "redacted", history, source_labeler))
+        return
+    if decision == "redact":
+        entries.append(_snapshot_row(path, "redacted", history, source_labeler))
         return
 
     if isinstance(node, Mapping):
@@ -307,7 +345,9 @@ def _project_node(
             return
         # Non-empty mappings are containers: recurse into literal string keys
         # only (never stringify other key types) without emitting a row for
-        # the contentless mapping itself.
+        # the contentless mapping itself. Cyclic edges are detected inside the
+        # recursive call, so ordinary siblings remain available.
+        child_ancestry = ancestry | {id(node)}
         for key in sorted(k for k in node.keys() if isinstance(k, str)):
             _project_node(
                 node[key],
@@ -316,12 +356,19 @@ def _project_node(
                 history,
                 source_labeler,
                 entries,
+                child_ancestry,
             )
         return
 
     # Non-mapping leaf (sequences are ordered single values).
-    if not _is_json_safe(node):
-        # Never serialize unknown/non-JSON runtime objects by stringification.
+    try:
+        # ``_to_json_value`` never shares containers with the caller, so the
+        # projected structure is already a detached ordinary-JSON value.
+        projected = _to_json_value(node, frozenset())
+    except _UnsupportedJSONValue:
+        # Never serialize unknown/non-JSON runtime objects, non-finite numbers
+        # or cyclic values by stringification; the whole sequence is one
+        # approved value, so it redacts as a unit.
         entries.append(_snapshot_row(path, "redacted", history, source_labeler))
         return
     entries.append(
@@ -330,7 +377,7 @@ def _project_node(
             _json_type_name(node),
             history,
             source_labeler,
-            value=_fresh_json_copy(node),
+            value=projected,
         )
     )
 

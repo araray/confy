@@ -3,6 +3,7 @@ deferred file-phase provenance merge."""
 
 import json
 import os
+from types import MappingProxyType
 
 import pytest
 
@@ -12,6 +13,65 @@ from confy.provenance import SNAPSHOT_SCHEMA, project_snapshot
 
 def _show_all(path, value):
     return "show"
+
+
+def test_snapshot_detaches_read_only_mapping_in_sequence():
+    backing = {"a": 1}
+    values = {"items": [MappingProxyType(backing)]}
+    entries = project_snapshot(
+        values, disclosure_policy=_show_all
+    ).as_dict()["entries"]
+    assert len(entries) == 1
+    assert entries[0]["path"] == ["items"]
+    assert entries[0]["type"] == "array"
+    assert entries[0]["value"] == [{"a": 1}]
+    backing["a"] = 2
+    assert entries[0]["value"] == [{"a": 1}]
+
+
+def test_snapshot_redacts_cyclic_sequence():
+    cyclic = []
+    cyclic.append(cyclic)
+    values = {"cyclic": cyclic, "ok": {"n": 1}}
+    entries = project_snapshot(
+        values, disclosure_policy=_show_all
+    ).as_dict()["entries"]
+    by_path = {tuple(e["path"]): e for e in entries}
+    edge = by_path[("cyclic",)]
+    assert edge["type"] == "redacted"
+    assert "value" not in edge
+    sibling = by_path[("ok", "n")]
+    assert sibling["type"] != "redacted"
+
+
+def test_snapshot_redacts_only_active_mapping_edge():
+    shared = {"leaf": 1}
+    ancestor = {"shared": shared}
+    ancestor["self"] = ancestor
+    values = {"root": ancestor, "alias": shared}
+    entries = project_snapshot(
+        values, disclosure_policy=_show_all
+    ).as_dict()["entries"]
+    redacted = [e for e in entries if e["type"] == "redacted"]
+    assert len(redacted) == 1
+    assert redacted[0]["path"] == ["root", "self"]
+    assert "value" not in redacted[0]
+
+    exact = project_snapshot(
+        values, selector=("root", "self"), disclosure_policy=_show_all
+    ).as_dict()["entries"]
+    assert len(exact) == 1
+    assert exact[0]["path"] == ["root", "self"]
+    assert exact[0]["type"] == "redacted"
+
+    deeper = project_snapshot(
+        values, selector=("root", "self", "shared"), disclosure_policy=_show_all
+    ).as_dict()["entries"]
+    assert deeper == []
+
+    by_path = {tuple(e["path"]): e for e in entries}
+    assert by_path[("root", "shared", "leaf")]["value"] == 1
+    assert by_path[("alias", "leaf")]["value"] == 1
 
 
 def _redact_secrets(path, value):
