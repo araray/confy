@@ -29,6 +29,7 @@ import os
 from collections.abc import Mapping, MutableSequence, Sequence
 from pathlib import Path
 from typing import Any, Union
+from typing import Callable as _Callable
 
 # Use tomli for reading TOML (works for Python 3.10+)
 try:
@@ -47,6 +48,12 @@ except ImportError:
 
 from .exceptions import MissingMandatoryConfig
 from .provenance import ProvenanceEntry, ProvenanceStore
+from .provenance import SnapshotView as _SnapshotView
+from .provenance import project_snapshot as _project_snapshot
+
+# Sentinel: a provenance key path that cannot be resolved against the
+# effective configuration (or does not match its recorded value).
+_PROVENANCE_PATH_UNRESOLVED = object()
 
 log = logging.getLogger(__name__)  # Logger for confy loader
 
@@ -716,6 +723,12 @@ class Config(dict[str, Any]):
             effective_file_paths.extend(file_paths)
 
         # --- Step 1c: Load and merge files in order ---
+        # Provenance for the file phase is recorded into a deferred store and
+        # only merged into the main store after defaults and args/kwargs (but
+        # before env and overrides_dict). This keeps provenance consistent
+        # with the effective value merge, where file_data is merged last in
+        # Step 2 and therefore wins over args_kwargs.
+        file_phase_provenance = ProvenanceStore() if self._provenance else None
         if effective_file_paths:
             file_data: dict[str, Any] = {}
             for file_entry in effective_file_paths:
@@ -745,7 +758,7 @@ class Config(dict[str, Any]):
                         file_data,
                         single_file_data,
                         _source=f"file:{expanded}",
-                        _provenance=self._provenance,
+                        _provenance=file_phase_provenance,
                     )
                 else:
                     # Non-namespaced: use the original _load_config_file for backward
@@ -758,7 +771,7 @@ class Config(dict[str, Any]):
                             file_data,
                             single_file_data,
                             _source=f"file:{expanded}",
-                            _provenance=self._provenance,
+                            _provenance=file_phase_provenance,
                         )
                     except FileNotFoundError:
                         if file_path is not None and raw_path == file_path:
@@ -801,6 +814,14 @@ class Config(dict[str, Any]):
             final_merged_data = deep_merge(
                 final_merged_data,
                 file_data,
+            )
+        # Deferred merge of the file phase's provenance: recorded only after
+        # defaults and args/kwargs, and before env / overrides_dict, so the
+        # winning layer matches the effective value merge (file wins where it
+        # provides a key).
+        if self._provenance is not None and file_phase_provenance is not None:
+            self._replay_deferred_provenance(
+                file_data, file_phase_provenance
             )
         log.debug(
             f"DEBUG [confy.__init__]: After merging base data (defaults, args/kwargs, file): {final_merged_data}"
@@ -1910,6 +1931,155 @@ class Config(dict[str, Any]):
         if self._provenance is None:
             return {}
         return {k: v.source for k, v in self._provenance.all_entries().items()}
+
+    @staticmethod
+    def _effective_value_at(data: Any, key: str) -> Any:
+        """Resolve a dot-notation provenance key against ``data``.
+
+        Returns ``_MISSING``-like sentinel when the path cannot be resolved.
+        Tries the dot-split traversal first and, as a fallback for keys that
+        were stored under a literal dotted key, the whole key as a single
+        top-level mapping key.
+        """
+        node: Any = data
+        for part in key.split("."):
+            if isinstance(node, dict) and part in node:
+                node = node[part]
+            else:
+                node = _PROVENANCE_PATH_UNRESOLVED
+                break
+        if node is not _PROVENANCE_PATH_UNRESOLVED:
+            return node
+        if isinstance(data, dict) and key in data:
+            return data[key]
+        return _PROVENANCE_PATH_UNRESOLVED
+
+    @staticmethod
+    def _provenance_value_matches(a: Any, b: Any) -> bool:
+        """Type-aware equality used to validate recorded provenance values."""
+        if isinstance(a, bool) != isinstance(b, bool):
+            return False
+        try:
+            return bool(a == b)
+        except Exception:
+            return False
+
+    def _replay_deferred_provenance(
+        self, file_data: dict, deferred: "ProvenanceStore"
+    ) -> None:
+        """Merge a deferred file-phase provenance store into the main store.
+
+        Entries are replayed in their original recording order (so override
+        chains are preserved), skipping any key whose recorded value no longer
+        matches the effective value in ``file_data`` — stale or ambiguous
+        provenance must not win. Validating against ``file_data`` (not the
+        final merged data) ensures a leaf that a later file replaced away
+        cannot win merely by matching a surviving default value.
+        """
+        for key in list(deferred.all_entries()):
+            history = deferred.get_history(key)
+            current = history[-1] if history else None
+            if current is None:
+                continue
+            effective = self._effective_value_at(file_data, key)
+            if effective is _PROVENANCE_PATH_UNRESOLVED:
+                continue
+            if not self._provenance_value_matches(effective, current.value):
+                continue
+            for entry in history:
+                if self._provenance is not None:
+                    self._provenance.record(key, entry.value, entry.source)
+
+    def _has_competing_dotted_key(self, path_tuple: tuple[str, ...]) -> bool:
+        """Detect an alternative structural spelling of a nested path.
+
+        The legacy provenance store is keyed by dot-joined strings, so a
+        nested path ``("a", "b")`` and a literal mapping key ``"a.b"``
+        collapse to the same provenance key. Whenever the active mapping
+        contains such a competing literal key (two or more of the remaining
+        components joined by dots) at any level of the path, attribution is
+        ambiguous and the snapshot must withhold provenance.
+
+        All lookups are literal (``dict.get``), because ``Config.__contains__``
+        resolves dot-notation and would mask exactly the ambiguity tested
+        here. Components with literal dots already report unknown elsewhere.
+        """
+        node: Any = self
+        for i, component in enumerate(path_tuple):
+            remaining = path_tuple[i:]
+            if len(remaining) >= 2 and isinstance(node, dict):
+                for j in range(2, len(remaining) + 1):
+                    if dict.__contains__(node, ".".join(remaining[:j])):
+                        return True
+            if i + 1 < len(path_tuple):
+                if not isinstance(node, dict):
+                    return False
+                node = dict.get(node, component, _PROVENANCE_PATH_UNRESOLVED)
+                if node is _PROVENANCE_PATH_UNRESOLVED:
+                    return False
+        return False
+
+    def _snapshot_history(
+        self,
+    ) -> "_Callable[[tuple[str, ...]], tuple[str, ...]] | None":
+        """Build the trusted history callback for snapshot projection.
+
+        Returns ``None`` when provenance tracking is disabled. The callback
+        refuses paths containing literal dots (ambiguous against dot-notation
+        provenance keys) and paths whose current effective value no longer
+        matches the last recorded provenance value.
+        """
+        if self._provenance is None:
+            return None
+        store = self._provenance
+
+        def _history(path_tuple: tuple[str, ...]) -> tuple[str, ...]:
+            if any("." in component for component in path_tuple):
+                return ()
+            key = ".".join(path_tuple)
+            # Withhold provenance when a literal dotted mapping key could
+            # produce the same dot-joined provenance key as this nested path.
+            if self._has_competing_dotted_key(path_tuple):
+                return ()
+            current = store.get(key)
+            if current is None:
+                return ()
+            effective = self._effective_value_at(self, key)
+            if effective is _PROVENANCE_PATH_UNRESOLVED:
+                return ()
+            if not self._provenance_value_matches(effective, current.value):
+                return ()
+            return tuple(entry.source for entry in store.get_history(key))
+
+        return _history
+
+    def snapshot_view(
+        self,
+        selector: tuple[str, ...] = (),
+        *,
+        disclosure_policy: "_Callable[[tuple[str, ...], Any], str]",
+        source_labeler: "_Callable[[str], str | None] | None" = None,
+    ) -> "_SnapshotView":
+        """Project this effective configuration into a safe snapshot view.
+
+        Delegates to
+        :func:`confy.provenance.project_snapshot` using this config's optional
+        provenance. See the project_snapshot documentation for the policy and
+        descriptor semantics.
+        """
+        if not isinstance(selector, tuple) or not all(
+            isinstance(component, str) for component in selector
+        ):
+            raise TypeError("selector must be a tuple of literal string key components")
+        # Pass this config itself: project_snapshot resolves the selector and
+        # keeps full row paths starting at the requested selector.
+        return _project_snapshot(
+            self,
+            tuple(selector),
+            disclosure_policy=disclosure_policy,
+            source_labeler=source_labeler,
+            history=self._snapshot_history(),
+        )
 
     # --- Standard Representation Methods ---
     def __repr__(self) -> str:

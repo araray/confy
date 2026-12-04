@@ -17,8 +17,342 @@ Thread-safety:
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
+import math
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable, Mapping, Sequence
+
+# --- Safe Effective-Configuration Snapshot Export (confy.snapshot.v1) ---
+
+#: Versioned schema identifier emitted by :func:`project_snapshot` and
+#: :meth:`confy.loader.Config.snapshot_view`.
+SNAPSHOT_SCHEMA = "confy.snapshot.v1"
+
+#: Source categories recognized by the built-in source normalizer. Any raw
+#: source string whose prefix is not listed here is reported as ``"unknown"``.
+#: Raw environment names, namespaces and filenames are never emitted.
+RECOGNIZED_SOURCE_LAYERS = frozenset(
+    {
+        "app_defaults",
+        "defaults",
+        "args_kwargs",
+        "file",
+        "env",
+        "overrides_dict",
+        "default",
+        "workspace",
+        "user",
+        "cli",
+    }
+)
+
+_MISSING = object()
+
+
+def normalize_source_descriptor(raw_source: Any) -> dict[str, str]:
+    """Normalize a raw provenance source string into a safe descriptor.
+
+    The built-in descriptor is ``{"layer": <category or "unknown">}``. Only the
+    fixed category prefix is exposed — raw environment variable names,
+    namespaces and filenames are never included.
+    """
+    if isinstance(raw_source, str) and raw_source:
+        layer = raw_source.split(":", 1)[0]
+        if layer not in RECOGNIZED_SOURCE_LAYERS:
+            layer = "unknown"
+    else:
+        layer = "unknown"
+    return {"layer": layer}
+
+
+def _json_type_name(value: Any) -> str:
+    """Map a Python value to its JSON type name."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, Mapping):
+        return "object"
+    if isinstance(value, (list, tuple)):
+        return "array"
+    return "redacted"
+
+
+def _is_json_safe(value: Any) -> bool:
+    """True if ``value`` is fully JSON-compatible (no stringification)."""
+    if value is None or isinstance(value, bool):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, int):
+        return True
+    if isinstance(value, str):
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(_is_json_safe(item) for item in value)
+    if isinstance(value, Mapping):
+        return all(
+            isinstance(key, str) and _is_json_safe(item)
+            for key, item in value.items()
+        )
+    return False
+
+
+def _fresh_json_copy(value: Any) -> Any:
+    """Return a fresh plain (JSON-compatible) copy of a JSON-safe value."""
+    return json.loads(json.dumps(copy.deepcopy(value), ensure_ascii=False))
+
+
+def _source_descriptors(
+    path: tuple[str, ...],
+    history: Callable[[tuple[str, ...]], Sequence[str]] | None,
+    source_labeler: Callable[[str], str | None] | None,
+) -> list[dict[str, str]]:
+    """Build ordered normalized source descriptors for a leaf path."""
+    if history is None:
+        return []
+    try:
+        raw_sources = tuple(history(path) or ())
+    except Exception:
+        return []
+    descriptors: list[dict[str, str]] = []
+    for raw in raw_sources:
+        descriptor = normalize_source_descriptor(raw)
+        if source_labeler is not None:
+            try:
+                label = source_labeler(raw)
+            except Exception:
+                label = None
+            if isinstance(label, str) and label:
+                descriptor["label"] = label
+        descriptors.append(descriptor)
+    return descriptors
+
+
+@dataclass(frozen=True)
+class SnapshotView:
+    """Immutable view over a projected effective-configuration snapshot.
+
+    The instance is a frozen dataclass holding an immutable canonical JSON
+    string; ``as_dict()``/``to_json()`` parse from that string into fresh
+    objects, so mutating the result (or the source configuration afterwards)
+    never affects this view. ``digest`` is the SHA-256 of the canonical UTF-8
+    JSON of the public fields excluding ``digest`` itself.
+    """
+
+    schema: str
+    provenance_available: bool
+    _canonical: str = field(repr=False)
+    digest: str = ""
+
+    @classmethod
+    def create(
+        cls,
+        entries: Sequence[dict[str, Any]],
+        provenance_available: bool,
+    ) -> "SnapshotView":
+        """Build a view from snapshot rows via their canonical JSON form."""
+        canonical = json.dumps(
+            {
+                "schema": SNAPSHOT_SCHEMA,
+                "provenance_available": bool(provenance_available),
+                "entries": list(entries),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return cls(
+            schema=SNAPSHOT_SCHEMA,
+            provenance_available=bool(provenance_available),
+            _canonical=canonical,
+            digest=digest,
+        )
+
+    @property
+    def entries(self) -> list[dict[str, Any]]:
+        """Detached, freshly-parsed entry rows (safe to mutate)."""
+        return json.loads(self._canonical)["entries"]
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a fresh mutable dict of the public snapshot fields."""
+        data = json.loads(self._canonical)
+        data["digest"] = self.digest
+        return data
+
+    def to_json(self) -> str:
+        """Return the snapshot serialized as canonical JSON text."""
+        return json.dumps(
+            self.as_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"SnapshotView(schema={self.schema!r}, "
+            f"digest={self.digest!r})"
+        )
+
+
+def project_snapshot(
+    values: Mapping[str, Any],
+    selector: tuple[str, ...] = (),
+    *,
+    disclosure_policy: Callable[[tuple[str, ...], Any], str],
+    source_labeler: Callable[[str], str | None] | None = None,
+    history: Callable[[tuple[str, ...]], Sequence[str]] | None = None,
+) -> SnapshotView:
+    """Project an already-resolved mapping into a safe snapshot view.
+
+    Args:
+        values: An already-resolved (effective) mapping. It is never mutated;
+            the projection is independent of later edits to it.
+        selector: Tuple of literal string mapping key components. Empty means
+            the root. Unknown keys yield an empty ``entries`` list.
+        disclosure_policy: Callable ``(path_tuple, value) -> "show" |
+            "redact" | "omit"``. A parent mapping decision of ``omit`` or
+            ``redact`` stops discovery of descendants.
+        source_labeler: Optional trusted callable returning a caller-supplied
+            safe alias (or ``None``) added to source descriptors as ``label``.
+        history: Optional callable ``(path_tuple) -> oldest-to-newest raw
+            source strings`` for a leaf.
+
+    Returns:
+        An immutable :class:`SnapshotView` with ``as_dict()`` and ``to_json()``.
+        Values are exposed only when the policy explicitly admitted the row and
+        the value is JSON-safe; non-JSON runtime objects are never serialized
+        via ``repr``/``str``.
+    """
+    if not isinstance(selector, tuple) or not all(
+        isinstance(component, str) for component in selector
+    ):
+        raise TypeError("selector must be a tuple of literal string key components")
+
+    # Descend through the selector, keeping the full path starting at the
+    # requested selector. Each ancestor must be *exactly* "show"; any other
+    # ancestor decision ("omit"/"redact" or unrecognized) fails closed and
+    # hides the selected descendant. Missing components are resolved with
+    # literal indexing (never membership tests, whose semantics can differ),
+    # and a missing component yields an empty entries list.
+    node: Any = values
+    for depth, component in enumerate(selector):
+        if not isinstance(node, Mapping):
+            node = _MISSING
+            break
+        ancestor_decision = disclosure_policy(selector[:depth], node)
+        if ancestor_decision != "show":
+            # Fail closed without disclosing or echoing caller-supplied values.
+            node = _MISSING
+            break
+        try:
+            node = node[component]
+        except KeyError:
+            node = _MISSING
+            break
+
+    entries: list[dict[str, Any]] = []
+    if node is not _MISSING:
+        _project_node(
+            node,
+            selector,
+            disclosure_policy,
+            history,
+            source_labeler,
+            entries,
+        )
+    return SnapshotView.create(entries, provenance_available=history is not None)
+
+
+def _project_node(
+    node: Any,
+    path: tuple[str, ...],
+    disclosure_policy: Callable[[tuple[str, ...], Any], str],
+    history: Callable[[tuple[str, ...]], Sequence[str]] | None,
+    source_labeler: Callable[[str], str | None] | None,
+    entries: list[dict[str, Any]],
+) -> None:
+    """Recursively project one node, honoring the disclosure policy."""
+    decision = disclosure_policy(path, node)
+    if decision == "omit":
+        return
+    if decision == "redact":
+        entries.append(_snapshot_row(path, "redacted", history, source_labeler))
+        return
+    if decision not in ("show", "redact", "omit"):
+        # Unrecognized decisions fail closed: the row is simply omitted,
+        # without raising or interpolating the caller-supplied value.
+        return
+
+    if isinstance(node, Mapping):
+        if not node:
+            # An empty mapping is a leaf: preserve it as an empty object row.
+            entries.append(
+                _snapshot_row(
+                    path,
+                    "object",
+                    history,
+                    source_labeler,
+                    value={},
+                )
+            )
+            return
+        # Non-empty mappings are containers: recurse into literal string keys
+        # only (never stringify other key types) without emitting a row for
+        # the contentless mapping itself.
+        for key in sorted(k for k in node.keys() if isinstance(k, str)):
+            _project_node(
+                node[key],
+                path + (key,),
+                disclosure_policy,
+                history,
+                source_labeler,
+                entries,
+            )
+        return
+
+    # Non-mapping leaf (sequences are ordered single values).
+    if not _is_json_safe(node):
+        # Never serialize unknown/non-JSON runtime objects by stringification.
+        entries.append(_snapshot_row(path, "redacted", history, source_labeler))
+        return
+    entries.append(
+        _snapshot_row(
+            path,
+            _json_type_name(node),
+            history,
+            source_labeler,
+            value=_fresh_json_copy(node),
+        )
+    )
+
+
+def _snapshot_row(
+    path: tuple[str, ...],
+    type_name: str,
+    history: Callable[[tuple[str, ...]], Sequence[str]] | None,
+    source_labeler: Callable[[str], str | None] | None,
+    value: Any = _MISSING,
+) -> dict[str, Any]:
+    """Build one immutable snapshot row."""
+    descriptors = _source_descriptors(path, history, source_labeler)
+    row: dict[str, Any] = {
+        "path": list(path),
+        "type": type_name,
+        "winner": descriptors[-1] if descriptors else None,
+        "overrides": descriptors[:-1],
+    }
+    if value is not _MISSING:
+        row["value"] = value
+    return row
 
 
 @dataclass(frozen=True)
