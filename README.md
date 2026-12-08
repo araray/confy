@@ -300,6 +300,7 @@ cfg = Config(
     app_defaults: dict[str, dict] = None,
         # Per-application default configs. Keys are app names (top-level namespaces),
         # values are default config dicts. Merged before file loading (lowest precedence).
+        # A registered namespace keeps its own TOML keys when they match root defaults.
         # Example: app_defaults={"myapp": {"debug": False, "port": 8080}}
 
     app_prefixes: dict[str, str] = None,

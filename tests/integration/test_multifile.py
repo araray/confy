@@ -181,6 +181,27 @@ class TestTomlKeyPromotion:
     covers the two edges:
     """
 
+    @pytest.mark.parametrize("multi_file", [False, True])
+    def test_preserves_registered_app_sections_while_promoting_legacy_wrappers(self, tmp_path, multi_file):
+        profile = tmp_path / "mixed.toml"
+        profile.write_text(
+            '[workbench.research]\nhost_store_dir = "/owned/store"\n'
+            '[reports.research]\nmax_results = 8\n'
+            '[legacy.database]\nport = 5433\n'
+        )
+        source = {"file_paths": [str(profile)]} if multi_file else {"file_path": str(profile)}
+        config = Config(
+            defaults={"research": {"max_results": 4}, "database": {"port": 5432}},
+            app_defaults={"workbench": {}},
+            app_prefixes={"reports": "CONFY_TEST_REPORTS"},
+            load_dotenv_file=False,
+            **source,
+        )
+        assert config.get("research") == {"max_results": 4}
+        assert config.get("workbench.research.host_store_dir") == "/owned/store"
+        assert config.get("reports.research.max_results") == 8
+        assert config.get("database.port") == 5433
+
     def test_already_at_root_warns_and_keeps_root_value(self, tmp_path, caplog) -> None:
         """Line 829: when a TOML key exists BOTH at root AND in a section,
         the root value wins and the in-section one is skipped with a

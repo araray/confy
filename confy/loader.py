@@ -729,6 +729,7 @@ class Config(dict[str, Any]):
         # with the effective value merge, where file_data is merged last in
         # Step 2 and therefore wins over args_kwargs.
         file_phase_provenance = ProvenanceStore() if self._provenance else None
+        app_namespaces = frozenset(app_defaults or ()) | frozenset(app_prefixes or ())
         if effective_file_paths:
             file_data: dict[str, Any] = {}
             for file_entry in effective_file_paths:
@@ -765,7 +766,7 @@ class Config(dict[str, Any]):
                     # compat (preserves TOML key promotion against defaults)
                     try:
                         single_file_data = self._load_config_file(
-                            expanded, defaults_data
+                            expanded, defaults_data, app_namespaces=app_namespaces
                         )
                         file_data = deep_merge(
                             file_data,
@@ -789,7 +790,7 @@ class Config(dict[str, Any]):
                 f"[confy.__init__]: Merged file_data from {len(effective_file_paths)} source(s)"
             )
         else:
-            file_data = self._load_config_file(file_path, defaults_data)
+            file_data = self._load_config_file(file_path, defaults_data, app_namespaces=app_namespaces)
         log.debug(f"DEBUG [confy.__init__]: Collected file_data: {file_data}")
 
         # --- Step 2: Merge Base Data ---
@@ -1133,11 +1134,12 @@ class Config(dict[str, Any]):
         return {namespace: data}
 
     def _load_config_file(
-        self, file_path: str | None, defaults_data: dict[str, Any] | None = None
+        self, file_path: str | None, defaults_data: dict[str, Any] | None = None,
+        *, app_namespaces: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         """
         Loads and parses JSON or TOML config file.
-        Handles TOML key promotion based on defaults.
+        Handles legacy TOML key promotion outside registered application namespaces.
         """
         if not file_path:
             return {}
@@ -1159,6 +1161,8 @@ class Config(dict[str, Any]):
                     root_default_keys = set(defaults_data.keys())
                     promoted_keys = set()
                     for section_key, section_data in list(file_content.items()):
+                        if section_key in app_namespaces:
+                            continue
                         if isinstance(section_data, dict):
                             section_keys = set(section_data.keys())
                             keys_to_promote = root_default_keys.intersection(
