@@ -1,3 +1,25 @@
+# Confy 0.4.4 — published as `namandu-confy`
+
+The distribution is now named `namandu-confy`. The PyPI project named `confy`
+belongs to an unrelated package, so this library could not be installed from
+PyPI by name, and a requirement written as `confy>=...` could be satisfied by
+that other package.
+
+What changes for you:
+
+- Install with `pip install namandu-confy`.
+- In another project's requirements, write `namandu-confy>=0.4.4` where it said
+  `confy>=...`.
+- If an environment has the old distribution installed, remove it first:
+  `pip uninstall confy`, then install `namandu-confy`. Both provide the same
+  `confy` package directory.
+
+What does not change: `import confy`, the `confy` command, and every API.
+`importlib.metadata.version("confy")` no longer finds the package; read
+`confy.__version__` or ask for `"namandu-confy"`.
+
+---
+
 # Confy 0.4.3 — nested configuration source isolation
 
 Nested mappings now use a pure internal wrapper instead of recursively

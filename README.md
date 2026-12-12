@@ -74,11 +74,18 @@
 
 **Requires Python 3.10 or later.**
 
-Install `confy` and its dependencies using pip:
+Install it with pip. The package is published as `namandu-confy`:
 
 ```bash
-pip install confy
+pip install namandu-confy
 ````
+
+The PyPI project named `confy` is a different, unrelated package, so
+`pip install confy` does not install this library. Only the name you install
+differs: in code it is `import confy`, and the command is `confy`.
+
+To depend on it from another project, write `namandu-confy>=0.4.4` in that
+project's requirements.
 
 Alternatively, to install directly from the source code:
 
