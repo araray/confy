@@ -10,8 +10,11 @@ build-backend = "setuptools.build_meta"
 include = ["confy*"]
 
 [project]
-name = "confy"
-version = "0.4.3"
+# Published on PyPI as "namandu-confy". The PyPI project called "confy" is an
+# unrelated package, so "pip install confy" installs something else. Only the
+# distribution name differs: the import name and the command are still "confy".
+name = "namandu-confy"
+version = "0.4.4"
 description = "Minimal Python configuration library with dot-notation, JSON/TOML, env-var and dict overrides."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -32,6 +35,11 @@ classifiers = [
   "Programming Language :: Python :: 3.13",
   "Operating System :: OS Independent"
 ]
+
+[project.urls]
+Repository = "https://github.com/araray/confy"
+Documentation = "https://github.com/araray/confy/blob/main/docs/confy_usage_guide.md"
+"Release notes" = "https://github.com/araray/confy/blob/main/release_notes.md"
 
 [project.optional-dependencies]
 dev = [

@@ -24,10 +24,11 @@ from .loader import contains_dot
 try:
     # Single source of truth: the version recorded in package metadata
     # (i.e. [project].version in pyproject.toml at install/build time).
-    __version__ = _pkg_version("confy")
+    # The distribution is named "namandu-confy"; the import name is "confy".
+    __version__ = _pkg_version("namandu-confy")
 except _PackageNotFoundError:  # pragma: no cover - running from a source tree
     # Fallback for environments where confy is importable but not installed
     # (e.g. sys.path manipulation). Keep in sync with pyproject.toml.
-    __version__ = "0.4.3"
+    __version__ = "0.4.4"
 
 __all__ = ["contains_dot", "__version__"]

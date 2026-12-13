@@ -13,10 +13,10 @@ Throughout this guide, we’ll walk through setting up and using confy in a proj
 
 ## Installation
 
-Make sure you have **Python 3.10+** installed, as confy requires it. Install confy from PyPI using pip:
+Make sure you have **Python 3.10+** installed, as confy requires it. Install confy from PyPI using pip. The package is published as `namandu-confy` (the PyPI project named `confy` is an unrelated package):
 
 ```bash
-pip install confy
+pip install namandu-confy
 ```
 
 This will install both the confy library (for use in Python via `import confy`) and the `confy` command-line tool. Alternatively, you can install from source by cloning the GitHub repository and running `pip install .` in the project directory.
