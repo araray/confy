@@ -1,3 +1,18 @@
+# Confy 0.4.5 — registered namespaces keep their own keys
+
+One fix in the loader, and a smaller source archive.
+
+- **A registered application namespace keeps its TOML keys.** When a config
+  file is loaded with `app_defaults` or `app_prefixes`, a table that belongs to
+  one of those namespaces is no longer treated as a legacy section: keys in it
+  that happen to match a root default stay where they were written instead of
+  being promoted to the root. Legacy promotion still applies to every other
+  section.
+- **The source archive no longer contains a link to a local virtual
+  environment.** A `venv` symlink had been committed; it is removed and ignored.
+
+Nothing else changes. Install with `pip install namandu-confy`.
+
 # Confy 0.4.4 — published as `namandu-confy`
 
 The distribution is now named `namandu-confy`. The PyPI project named `confy`
