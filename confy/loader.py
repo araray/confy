@@ -46,7 +46,7 @@ try:
 except ImportError:
     load_dotenv, find_dotenv = None, None
 
-from .exceptions import MissingMandatoryConfig
+from .exceptions import MissingMandatoryConfig, RequiredConfigFileError
 from .provenance import ProvenanceEntry, ProvenanceStore
 from .provenance import SnapshotView as _SnapshotView
 from .provenance import project_snapshot as _project_snapshot
@@ -627,6 +627,8 @@ class Config(dict[str, Any]):
     objects, allowing chained dot-notation access (e.g., `cfg.section.subsection.key`).
     """
 
+    supports_required_file_paths = True
+
     def __init__(
         self,
         # --- Configuration Sources ---
@@ -661,6 +663,7 @@ class Config(dict[str, Any]):
         track_provenance: bool = False,
         # --- Direct Initialization (low precedence) ---
         *args,  # Allow initializing with a dictionary, e.g., Config({'a': 1})
+        required_file_paths: Sequence[str] | None = None,
         **kwargs,
     ):  # Allow initializing with keyword args, e.g., Config(a=1)
         # Validate env_remap_fallback up front for a clear error.
@@ -721,6 +724,11 @@ class Config(dict[str, Any]):
             effective_file_paths.append(file_path)
         if file_paths is not None:
             effective_file_paths.extend(file_paths)
+        required_paths = frozenset(required_file_paths or ())
+        if required_paths and not required_paths.issubset(
+            entry[0] if isinstance(entry, tuple) else entry for entry in effective_file_paths
+        ):
+            raise ValueError("Each required_file_paths entry must also occur in file_path or file_paths.")
 
         # --- Step 1c: Load and merge files in order ---
         # Provenance for the file phase is recorded into a deferred store and
@@ -741,15 +749,21 @@ class Config(dict[str, Any]):
                     raw_path = file_entry
 
                 expanded = os.path.expanduser(os.path.expandvars(raw_path))
+                required = raw_path in required_paths
 
                 if namespace is not None:
                     # Multi-file mode: skip missing files with a warning
                     if not os.path.exists(expanded):
+                        if required:
+                            raise RequiredConfigFileError(expanded, missing=True)
                         log.warning(f"Config file not found, skipping: {expanded}")
                         continue
                     try:
                         single_file_data = self._load_single_file(expanded)
                     except Exception as e:
+                        if required:
+                            missing = isinstance(e, FileNotFoundError) or isinstance(e.__cause__, FileNotFoundError)
+                            raise RequiredConfigFileError(expanded, missing=missing) from None
                         log.warning(f"Failed to load config file {expanded}: {e}")
                         continue
                     single_file_data = self._apply_namespace(
@@ -775,12 +789,16 @@ class Config(dict[str, Any]):
                             _provenance=file_phase_provenance,
                         )
                     except FileNotFoundError:
+                        if required:
+                            raise RequiredConfigFileError(expanded, missing=True) from None
                         if file_path is not None and raw_path == file_path:
                             # Original file_path: preserve existing raise behavior
                             raise
                         log.warning(f"Config file not found, skipping: {expanded}")
                         continue
                     except Exception as e:
+                        if required:
+                            raise RequiredConfigFileError(expanded, missing=isinstance(e.__cause__, FileNotFoundError)) from None
                         if file_path is not None and raw_path == file_path:
                             raise
                         log.warning(f"Failed to load config file {expanded}: {e}")

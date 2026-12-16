@@ -31,6 +31,7 @@ import logging
 
 import pytest
 
+from confy.exceptions import RequiredConfigFileError
 from confy.loader import Config
 
 pytestmark = pytest.mark.integration
@@ -74,6 +75,25 @@ class TestMultiFileParseFailures:
     """When a file in ``file_paths`` can't be parsed, it must be skipped
     with a warning. The other files continue to load.
     """
+
+    @pytest.mark.parametrize("namespace", [None, "chosen"])
+    @pytest.mark.parametrize("missing", [True, False])
+    def test_required_layer_fails_in_place_and_preserves_source_order(self, tmp_path, caplog, namespace, missing):
+        lower = tmp_path / "lower.toml"
+        lower.write_text('[chosen]\nroute="lower"\n')
+        selected = tmp_path / "selected.toml"
+        marker = "fixture-private-invalid-setting"
+        if not missing:
+            selected.write_text(f'"{marker}"=1\n"{marker}"=2\n')
+        entry = str(selected) if namespace is None else (str(selected), namespace)
+        options = {"file_paths": [str(lower), entry], "required_file_paths": [str(selected)],
+                   "load_dotenv_file": False}
+        with pytest.raises(RequiredConfigFileError) as caught:
+            Config(**options)
+        assert caught.value.path == str(selected) and caught.value.missing is missing
+        assert marker not in str(caught.value) and marker not in caplog.text
+        selected.write_text('[chosen]\nroute="selected"\n')
+        assert Config(**options).chosen.route == "selected"
 
     def test_namespaced_corrupt_file_skipped(self, tmp_path, caplog) -> None:
         """Lines 482-484: tuple form (namespaced) entry that fails to
