@@ -1,3 +1,12 @@
+# Confy 0.4.6 · Required configuration layers
+
+Callers can pass `required_file_paths` to the loader when a selected
+configuration file must exist and parse successfully. Every required path
+must also appear among the selected file paths. A `RequiredConfigFileError`
+identifies the path and distinguishes a missing file from a load failure.
+Import the exception from `confy.exceptions` or `confy.loader`.
+Existing callers keep their layer order and optional-file behavior.
+
 # Confy 0.4.5 — registered namespaces keep their own keys
 
 One fix in the loader, and a smaller source archive.

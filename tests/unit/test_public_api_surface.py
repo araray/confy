@@ -47,6 +47,7 @@ CONFY_LOADER_PUBLIC_API = [
     "Path",
     "ProvenanceEntry",
     "ProvenanceStore",
+    "RequiredConfigFileError",
     "Sequence",
     "Union",
     "contains_dot",

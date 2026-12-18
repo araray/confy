@@ -14,7 +14,7 @@ include = ["confy*"]
 # unrelated package, so "pip install confy" installs something else. Only the
 # distribution name differs: the import name and the command are still "confy".
 name = "namandu-confy"
-version = "0.4.5"
+version = "0.4.6"
 description = "Minimal Python configuration library with dot-notation, JSON/TOML, env-var and dict overrides."
 readme = "README.md"
 requires-python = ">=3.10"
