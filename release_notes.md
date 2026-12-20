@@ -1,3 +1,25 @@
+# Unreleased · Reloads, excluded variables and table keys
+
+Three loader changes, found by an application that loads its configuration
+more than once in a process.
+
+- **A reloaded `.env` file is read again.** Confy remembers which variables it
+  put into `os.environ` from a `.env` file. A later load of the same file takes
+  up values the file changed and withdraws values it no longer has, unless
+  something else changed the variable meanwhile. Before, the first load's values
+  stayed and won. Values from the file keep going into `os.environ`, and the
+  environment's own values still win over the file.
+- **`.env` values have their own provenance.** They are labelled
+  `dotenv:<path>` instead of `env:<PREFIX>*`, and `cfg.dotenv_variables()`
+  names the variables a load took from the file.
+- **`env_exclude`** names variables (case-insensitive) never read as keys,
+  even under the prefix: an application's own `MYAPP_HOME` or `MYAPP_SERVER`.
+- **`promote_toml_keys=False`** keeps every key of a TOML table in its table.
+  The default keeps the legacy promotion to the root.
+
+Existing callers keep their behaviour, except that a reload now sees the
+`.env` file as it is.
+
 # Confy 0.4.6 · Required configuration layers
 
 Callers can pass `required_file_paths` to the loader when a selected

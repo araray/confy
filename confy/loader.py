@@ -42,9 +42,9 @@ except ImportError:
 
 # Import load_dotenv from python-dotenv
 try:
-    from dotenv import find_dotenv, load_dotenv  # Added find_dotenv for check
+    from dotenv import dotenv_values, find_dotenv, load_dotenv
 except ImportError:
-    load_dotenv, find_dotenv = None, None
+    load_dotenv, find_dotenv, dotenv_values = None, None, None
 
 from .exceptions import MissingMandatoryConfig, RequiredConfigFileError
 from .provenance import ProvenanceEntry, ProvenanceStore
@@ -56,6 +56,11 @@ from .provenance import project_snapshot as _project_snapshot
 _PROVENANCE_PATH_UNRESOLVED = object()
 
 log = logging.getLogger(__name__)  # Logger for confy loader
+
+#: Variables confy put into ``os.environ`` from a .env file, by file, with the value it set.
+#: A later load of the same file refreshes or withdraws them, as long as nothing else changed
+#: them since; a variable set by anyone else is never touched.
+_DOTENV_INJECTED: dict[str, dict[str, str]] = {}
 
 # --- Helper Functions ---
 
@@ -661,6 +666,16 @@ class Config(dict[str, Any]):
         app_prefixes: dict[str, str] | None = None,
         # --- Provenance Tracking (Phase 2) ---
         track_provenance: bool = False,
+        # --- Legacy TOML key promotion ---
+        # True (the default, as before): a key of a TOML table that is also a
+        # root key of ``defaults`` is moved to the root. False: every table's
+        # keys stay where the file wrote them.
+        promote_toml_keys: bool = True,
+        # --- Environment variables that are not keys ---
+        # Names (matched without regard to case) never read as configuration
+        # keys, even when they carry the prefix: an application's own
+        # variables such as ``MYAPP_HOME`` or ``MYAPP_CONFIG``.
+        env_exclude: Sequence[str] | None = None,
         # --- Direct Initialization (low precedence) ---
         *args,  # Allow initializing with a dictionary, e.g., Config({'a': 1})
         required_file_paths: Sequence[str] | None = None,
@@ -679,6 +694,9 @@ class Config(dict[str, Any]):
         self._app_prefixes = app_prefixes or {}
         self._track_provenance = track_provenance
         self._provenance = ProvenanceStore() if track_provenance else None
+        self._env_exclude = frozenset(name.upper() for name in (env_exclude or ()))
+        self._dotenv_vars: frozenset[str] = frozenset()
+        self._dotenv_source = ""
 
         # --- Step 0: Load .env File (Conditional) ---
         # This loads into os.environ, making variables available for Step 1d
@@ -780,7 +798,8 @@ class Config(dict[str, Any]):
                     # compat (preserves TOML key promotion against defaults)
                     try:
                         single_file_data = self._load_config_file(
-                            expanded, defaults_data, app_namespaces=app_namespaces
+                            expanded, defaults_data, app_namespaces=app_namespaces,
+                            promote=promote_toml_keys,
                         )
                         file_data = deep_merge(
                             file_data,
@@ -808,7 +827,8 @@ class Config(dict[str, Any]):
                 f"[confy.__init__]: Merged file_data from {len(effective_file_paths)} source(s)"
             )
         else:
-            file_data = self._load_config_file(file_path, defaults_data, app_namespaces=app_namespaces)
+            file_data = self._load_config_file(file_path, defaults_data, app_namespaces=app_namespaces,
+                                               promote=promote_toml_keys)
         log.debug(f"DEBUG [confy.__init__]: Collected file_data: {file_data}")
 
         # --- Step 2: Merge Base Data ---
@@ -847,12 +867,26 @@ class Config(dict[str, Any]):
         )
 
         # --- Step 3: Process and Merge Environment Data ---
-        nested_env_data = self._collect_env_vars(self._prefix)
-        log.debug(
-            f"DEBUG [confy.__init__]: Collected nested env_data: {nested_env_data}"
-        )
-
-        if nested_env_data:
+        # Variables a .env file supplied are merged first, under their own
+        # provenance layer (``dotenv:<path>``), then the real environment's.
+        # They are distinct variables, so the order decides nothing but the
+        # label: a variable already set in the environment never came from
+        # the file (python-dotenv's ``override=False``).
+        for only, source in (
+            (self._dotenv_vars, f"dotenv:{self._dotenv_source}"),
+            (None, f"env:{self._prefix or ''}*"),
+        ):
+            if only is not None and not only:
+                continue
+            nested_env_data = self._collect_env_vars(
+                self._prefix, exclude=self._env_exclude | (self._dotenv_vars if only is None else frozenset()),
+                only=only,
+            )
+            log.debug(
+                f"DEBUG [confy.__init__]: Collected nested env_data ({source}): {nested_env_data}"
+            )
+            if not nested_env_data:
+                continue
             # Remap and flatten env data based on the structure of defaults and file data
             # Pass copies to avoid modification
             flat_remapped_env_data = self._remap_and_flatten_env_data(
@@ -863,21 +897,11 @@ class Config(dict[str, Any]):
                 self._load_dotenv_file,  # Pass load_dotenv_file flag
                 self._env_remap_fallback,  # I-05: explicit fallback strategy
             )
-            log.debug(
-                f"DEBUG [confy.__init__]: Flat remapped env data: {flat_remapped_env_data}"
-            )
-
-            # Structure the remapped flat data
             structured_env_data = self._structure_overrides(flat_remapped_env_data)
-            log.debug(
-                f"DEBUG [confy.__init__]: Structured env data after remapping: {structured_env_data}"
-            )
-
-            # Merge the structured env data
             final_merged_data = deep_merge(
                 final_merged_data,
                 structured_env_data,
-                _source=f"env:{self._prefix or ''}*",
+                _source=source,
                 _provenance=self._provenance,
             )
             log.debug(
@@ -887,7 +911,7 @@ class Config(dict[str, Any]):
         # --- Step 3b: Process per-app environment prefixes ---
         if self._app_prefixes:
             for app_name_key, app_prefix in self._app_prefixes.items():
-                app_env_data = self._collect_env_vars(app_prefix)
+                app_env_data = self._collect_env_vars(app_prefix, exclude=self._env_exclude)
                 if app_env_data:
                     # Get app-specific defaults for remapping context
                     app_defaults_for_remap = defaults_data.get(app_name_key, {})
@@ -1036,37 +1060,63 @@ class Config(dict[str, Any]):
         return resolved, False
 
     def _invoke_dotenv_loader(self, resolved_path: str) -> None:
-        """Call :func:`load_dotenv` on ``resolved_path`` with
-        ``override=False`` and log whether anything was injected.
+        """Put the variables of the .env file at ``resolved_path`` into ``os.environ``.
 
-        I-10 helper. ``override=False`` preserves the convention that
-        explicit ``os.environ`` settings take precedence over .env file
-        entries (so a user running ``MYAPP_HOST=x my_program`` gets
-        their CLI override even with a stale .env on disk).
+        A variable already set in the environment wins over the file
+        (python-dotenv's ``override=False``), so a user running
+        ``MYAPP_HOST=x my_program`` gets their value even with a stale .env
+        on disk. What the file supplied stays in ``os.environ``, where
+        programs read it (secrets referenced by variable name, for example).
+
+        confy remembers what it set. A later load of the same file therefore
+        refreshes a value the file changed, and withdraws one the file no
+        longer has, unless something else changed that variable meanwhile; and
+        :meth:`dotenv_variables` names the variables that came from the file,
+        whose provenance is ``dotenv:<path>`` rather than ``env``.
 
         Args:
             resolved_path: Path to the .env file. Caller ensures it
                 exists.
         """
+        key = os.path.abspath(resolved_path)
         try:
-            dotenv_was_loaded = load_dotenv(dotenv_path=resolved_path, override=False)
-            if dotenv_was_loaded:
-                log.debug(
-                    f"DEBUG [confy._load_dotenv_file_action]: Loaded .env file from: {resolved_path}."
-                )
-            else:
-                log.debug(
-                    f"DEBUG [confy._load_dotenv_file_action]: .env file found at {resolved_path} but did not load (all variables might already exist in env)."
-                )
+            values = dotenv_values(dotenv_path=resolved_path) if dotenv_values else None
         except Exception as e:  # pragma: no cover
-            # Defensive: python-dotenv shouldn't raise on a well-formed
-            # path that exists, but unexpected I/O errors (permission
-            # denied, mount lost mid-load) shouldn't crash the whole
-            # Config build — log and continue with whatever was already
-            # in os.environ.
+            # Unexpected I/O errors (permission denied, mount lost
+            # mid-load) shouldn't crash the whole Config build: log and
+            # continue with whatever was already in os.environ.
             log.warning(
                 f"Warning: Failed during .env file loading (path: {resolved_path}): {e}"
             )
+            return
+        if values is None:  # pragma: no cover - python-dotenv without dotenv_values
+            load_dotenv(dotenv_path=resolved_path, override=False)
+            return
+        injected = _DOTENV_INJECTED.setdefault(key, {})
+        ours: set[str] = set()
+        for name, set_value in list(injected.items()):
+            if os.environ.get(name) != set_value:
+                del injected[name]  # changed by someone else since: no longer ours
+            elif values.get(name) is None:
+                del os.environ[name]  # the file no longer has it
+                del injected[name]
+        for name, value in values.items():
+            if not name or value is None:
+                continue
+            if name in os.environ and name not in injected:
+                continue  # the environment's own value wins
+            os.environ[name] = value
+            injected[name] = value
+            ours.add(name)
+        self._dotenv_vars = frozenset(ours)
+        self._dotenv_source = key
+        log.debug(
+            f"DEBUG [confy._load_dotenv_file_action]: {len(ours)} variable(s) from .env file {resolved_path}."
+        )
+
+    def dotenv_variables(self) -> frozenset[str]:
+        """The environment variables this load took from a .env file."""
+        return self.__dict__.get("_dotenv_vars") or frozenset()
 
     @staticmethod
     def _load_single_file(file_path: str) -> dict[str, Any]:
@@ -1153,7 +1203,7 @@ class Config(dict[str, Any]):
 
     def _load_config_file(
         self, file_path: str | None, defaults_data: dict[str, Any] | None = None,
-        *, app_namespaces: frozenset[str] = frozenset(),
+        *, app_namespaces: frozenset[str] = frozenset(), promote: bool = True,
     ) -> dict[str, Any]:
         """
         Loads and parses JSON or TOML config file.
@@ -1175,7 +1225,7 @@ class Config(dict[str, Any]):
                 with open(file_path, mode="rb") as f:
                     file_content = tomli.load(f)
                 # --- TOML Key Promotion Logic ---
-                if file_content and defaults_data:
+                if file_content and defaults_data and promote:
                     root_default_keys = set(defaults_data.keys())
                     promoted_keys = set()
                     for section_key, section_data in list(file_content.items()):
@@ -1218,9 +1268,13 @@ class Config(dict[str, Any]):
         return copy.deepcopy(file_content) if file_content else {}
 
     @staticmethod
-    def _collect_env_vars(prefix: str | None) -> dict[str, Any]:
+    def _collect_env_vars(
+        prefix: str | None, *, exclude: frozenset[str] = frozenset(), only: frozenset[str] | None = None,
+    ) -> dict[str, Any]:
         """
         Collects environment variables matching the prefix into a *nested* dictionary.
+        ``exclude`` names variables (upper case) never read; ``only``, when given,
+        limits the collection to those variables.
         Uses underscore-to-dot conversion for keys, respecting double underscores.
         Values are parsed. Filters common system variables if prefix is "".
 
@@ -1296,6 +1350,8 @@ class Config(dict[str, Any]):
         for var, raw_value in os.environ.items():
             var_upper = var.upper()
             should_process = False
+            if var_upper in exclude or (only is not None and var not in only):
+                continue
 
             if prefix_upper and var_upper.startswith(prefix_upper):
                 should_process = True
@@ -1733,6 +1789,9 @@ class Config(dict[str, Any]):
             "_app_prefixes": {},
             "_track_provenance": False,
             "_provenance": None,
+            "_env_exclude": frozenset(),
+            "_dotenv_vars": frozenset(),
+            "_dotenv_source": "",
         }.items():
             object.__setattr__(wrapped, name, value)
         cls._wrap_nested_items(wrapped)
@@ -1786,6 +1845,9 @@ class Config(dict[str, Any]):
             "_app_prefixes",
             "_track_provenance",
             "_provenance",
+            "_env_exclude",
+            "_dotenv_vars",
+            "_dotenv_source",
         }
     )
 

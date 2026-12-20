@@ -94,6 +94,8 @@ cfg = Config(file_path="config.toml", defaults=defaults, mandatory=mandatory_key
 
 In this example, confy will read `config.toml` and merge it on top of the `defaults`. If the file doesn’t exist or contains invalid syntax, a `FileNotFoundError` or parsing error will be raised (more on error handling later). By default, confy will also look for a `.env` file after loading this file, and then apply env vars and overrides as described in the precedence list.
 
+**Keys of a table stay in their table with `promote_toml_keys=False`.** By default a key of a TOML table that is also a root key of `defaults` is moved to the root (legacy behaviour): with `defaults={"paths": {"catalog": ""}, "catalog": {...}}`, a file's `[paths] catalog = "/x"` would replace the whole `catalog` section. Pass `promote_toml_keys=False` to keep every key where the file wrote it.
+
 ## Environment Variable Overrides (and `.env` Support)
 
 Confy allows environment variables to override configuration values, which is very useful for adjusting settings per environment (e.g. dev, staging, production) and for keeping secrets out of config files.
@@ -117,6 +119,10 @@ export MYAPP_VERSION_TAG=v1.2.3   # "v1.2.3" is not JSON, so it stays as the str
 ```
 
 **Automatic `.env` Loading:** By default, confy will look for a file named `.env` in the current directory or its parents and load it (using `python-dotenv`) when you create a `Config`. This is handy for development: you can put environment variable definitions in a local `.env` file, and confy will load them into the environment as if they were set in the OS. *Important:* The `.env` loading is non-destructive – it **will not override** any environment variables that are already set in the environment before your program runs. In other words, real environment variables take priority over the `.env` file values. You can turn off automatic `.env` loading by passing `load_dotenv_file=False` to `Config`, or specify a custom path via `dotenv_path="path/to/your.env"` if your env file has a different name or location.
+
+What a `.env` file supplies stays in `os.environ`, where your program can read it. Confy remembers which variables it set: loading the same file again in the same process takes up a value the file changed and withdraws one the file no longer has, unless something else changed that variable in between. `cfg.dotenv_variables()` names the variables this load took from the file, and their provenance is `dotenv:<path>` rather than `env:…`.
+
+**Variables that are not keys.** An application often keeps variables of its own under its prefix (`MYAPP_HOME`, `MYAPP_CONFIG`). Pass their names as `env_exclude=["MYAPP_HOME", "MYAPP_CONFIG"]` (matched without regard to case) and confy never reads them as keys, under the main prefix or an app prefix.
 
 **Example `.env` file:**
 
@@ -579,6 +585,7 @@ Provenance entries use these source label formats:
 | App defaults | `app_defaults:name` | `app_defaults:semantiscan` |
 | User defaults | `defaults` | `defaults` |
 | Config file | `file:/path/to/file` | `file:/home/user/.config/llmcore/config.toml` |
+| `.env` file | `dotenv:/path/to/.env` | `dotenv:/srv/app/.env` |
 | Environment | `env:PREFIX_*` | `env:LLMCORE_*` |
 | App env prefix | `app_env:PREFIX_*` | `app_env:SEMANTISCAN_*` |
 | Overrides dict | `overrides_dict` | `overrides_dict` |
