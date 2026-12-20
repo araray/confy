@@ -5,7 +5,8 @@ more than once in a process.
 
 - **A reloaded `.env` file is read again.** Confy remembers which variables it
   put into `os.environ` from a `.env` file. A later load of the same file takes
-  up values the file changed and withdraws values it no longer has, unless
+  up values the file changed and withdraws values it no longer has (all of
+  them when the file is gone), unless
   something else changed the variable meanwhile. Before, the first load's values
   stayed and won. Values from the file keep going into `os.environ`, and the
   environment's own values still win over the file.

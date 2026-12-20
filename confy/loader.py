@@ -1006,6 +1006,9 @@ class Config(dict[str, Any]):
             return
 
         resolved, exists = self._resolve_dotenv_path(dotenv_path)
+        if resolved is not None and not exists:
+            # The file is gone: what confy took from it earlier goes too.
+            self._withdraw_dotenv(os.path.abspath(resolved), {})
         if not exists or resolved is None:
             return
         self._invoke_dotenv_loader(resolved)
@@ -1092,14 +1095,8 @@ class Config(dict[str, Any]):
         if values is None:  # pragma: no cover - python-dotenv without dotenv_values
             load_dotenv(dotenv_path=resolved_path, override=False)
             return
-        injected = _DOTENV_INJECTED.setdefault(key, {})
+        injected = self._withdraw_dotenv(key, values)
         ours: set[str] = set()
-        for name, set_value in list(injected.items()):
-            if os.environ.get(name) != set_value:
-                del injected[name]  # changed by someone else since: no longer ours
-            elif values.get(name) is None:
-                del os.environ[name]  # the file no longer has it
-                del injected[name]
         for name, value in values.items():
             if not name or value is None:
                 continue
@@ -1113,6 +1110,23 @@ class Config(dict[str, Any]):
         log.debug(
             f"DEBUG [confy._load_dotenv_file_action]: {len(ours)} variable(s) from .env file {resolved_path}."
         )
+
+    @staticmethod
+    def _withdraw_dotenv(key: str, values: Mapping[str, Any]) -> dict[str, str]:
+        """Forget the variables confy set from the .env file ``key`` that it no longer has.
+
+        A variable is withdrawn from ``os.environ`` only while it still has the
+        value confy set; one changed since belongs to whoever changed it.
+        Returns what confy still remembers setting from that file.
+        """
+        injected = _DOTENV_INJECTED.setdefault(key, {})
+        for name, set_value in list(injected.items()):
+            if os.environ.get(name) != set_value:
+                del injected[name]  # changed by someone else since: no longer ours
+            elif values.get(name) is None:
+                del os.environ[name]  # the file no longer has it
+                del injected[name]
+        return injected
 
     def dotenv_variables(self) -> frozenset[str]:
         """The environment variables this load took from a .env file."""

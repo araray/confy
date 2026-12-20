@@ -54,6 +54,15 @@ def test_a_second_load_sees_the_files_new_value_and_drops_a_removed_one(tmp_path
     assert cfg.dotenv_variables() == frozenset()
 
 
+def test_a_deleted_file_takes_its_values_with_it(tmp_path, clean_env):
+    env_file = tmp_path / ".env"
+    env_file.write_text("QZ_RUNNER_SEED=5\n")
+    _load(env_file)
+    env_file.unlink()
+    assert _load(env_file).runner.seed == 0
+    assert "QZ_RUNNER_SEED" not in os.environ
+
+
 def test_the_environments_own_value_wins_and_is_never_touched(tmp_path, clean_env, monkeypatch):
     env_file = tmp_path / ".env"
     env_file.write_text("QZ_RUNNER_SEED=5\n")
