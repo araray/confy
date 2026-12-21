@@ -1,4 +1,4 @@
-# Unreleased · Reloads, excluded variables and table keys
+# 0.4.7 · Reloads, excluded variables and table keys
 
 Three loader changes, found by an application that loads its configuration
 more than once in a process.
