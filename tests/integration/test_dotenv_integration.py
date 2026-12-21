@@ -272,7 +272,7 @@ class TestDotenvLibraryMissing:
 
 
 class TestDotenvLoadRaises:
-    """If python-dotenv's ``load_dotenv()`` itself raises (e.g., I/O
+    """If python-dotenv itself raises while reading the file (e.g., I/O
     failure during read), confy must swallow it and warn rather than
     propagating.
     """
@@ -281,7 +281,7 @@ class TestDotenvLoadRaises:
         def raising_loader(*args, **kwargs):
             raise OSError("simulated I/O failure")
 
-        monkeypatch.setattr(loader_mod, "load_dotenv", raising_loader)
+        monkeypatch.setattr(loader_mod, "dotenv_values", raising_loader)
         env_file = tmp_path / ".env"
         env_file.write_text("MYAPP_K=v\n")
         with caplog.at_level(logging.WARNING, logger="confy.loader"):
@@ -297,15 +297,11 @@ class TestDotenvLoadRaises:
         assert any("simulated I/O failure" in r.message for r in caplog.records)
 
     def test_load_returns_false_no_warning(self, tmp_path, monkeypatch, caplog) -> None:
-        """Line 693: ``load_dotenv`` returns ``False`` (file present but
-        all variables already exist in env, so nothing was actually
-        loaded). This is a DEBUG message path, not a warning.
+        """The file is present but every variable already exists in the
+        environment, so nothing is taken from it. This is an expected,
+        non-erroneous state, not a warning.
         """
-
-        def fake_loader(*args, **kwargs):
-            return False  # found file, but didn't change env
-
-        monkeypatch.setattr(loader_mod, "load_dotenv", fake_loader)
+        monkeypatch.setenv("MYAPP_K", "from-env")
         env_file = tmp_path / ".env"
         env_file.write_text("MYAPP_K=v\n")
         with caplog.at_level(logging.WARNING, logger="confy.loader"):

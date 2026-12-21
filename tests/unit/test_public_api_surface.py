@@ -53,6 +53,7 @@ CONFY_LOADER_PUBLIC_API = [
     "contains_dot",
     "copy",
     "deep_merge",
+    "dotenv_values",
     "find_dotenv",
     "get_by_dot",
     "json",

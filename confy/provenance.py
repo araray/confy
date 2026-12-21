@@ -38,6 +38,7 @@ RECOGNIZED_SOURCE_LAYERS = frozenset(
         "defaults",
         "args_kwargs",
         "file",
+        "dotenv",
         "env",
         "overrides_dict",
         "default",
